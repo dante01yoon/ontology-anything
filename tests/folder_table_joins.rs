@@ -132,6 +132,26 @@ fn folder_links_tables_like_the_same_files_zipped() {
 }
 
 #[test]
+fn foreign_keys_with_korean_headers_keep_their_own_relation() {
+    let tmp = tempfile::tempdir().unwrap();
+    // T3 leaves from and arrives at the same warehouse: two facts between one pair of rows.
+    fixture(
+        tmp.path(),
+        &[
+            ("창고.csv", "창고ID,창고명\nW1,서울\nW2,부산\nW3,대전\n"),
+            (
+                "운송.csv",
+                "운송번호,출발창고ID,도착창고ID\nT1,W1,W2\nT2,W2,W1\nT3,W3,W3\nT4,W1,W3\n",
+            ),
+        ],
+    );
+    let doc = folder(tmp.path(), &[]);
+    assert_eq!(of_type(&doc, "HAS_출발창고"), 4, "{:#?}", links(&doc));
+    assert_eq!(of_type(&doc, "HAS_도착창고"), 4, "{:#?}", links(&doc));
+    assert_eq!(links(&doc), links(&zip(tmp.path(), &[])));
+}
+
+#[test]
 fn subfolders_link_and_cite_relative_paths() {
     let tmp = tempfile::tempdir().unwrap();
     // Two files named `orders.csv` in different folders keep their own paths.
