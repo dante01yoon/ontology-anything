@@ -330,6 +330,63 @@ fn own_turtle_and_json_ld_output_reads_back_to_the_same_graph() {
     }
 }
 
+/// The names a graph uses: each entity's type with its property keys, and each relation's
+/// type with the names at its ends.
+fn names_used(doc: &Value) -> Vec<String> {
+    let name = |id: &Value| {
+        let e = entities(doc).iter().find(|e| e["id"] == *id).unwrap();
+        e["properties"]["name"].as_str().unwrap_or("").to_string()
+    };
+    let mut v: Vec<String> = entities(doc)
+        .iter()
+        .map(|e| {
+            let keys = e["properties"].as_object().unwrap().keys();
+            let keys: Vec<&str> = keys.map(String::as_str).filter(|k| *k != "iri").collect();
+            format!("{} {keys:?}", e["type"].as_str().unwrap())
+        })
+        .chain(relations(doc).iter().map(|r| {
+            let (s, t) = (name(&r["source_id"]), name(&r["target_id"]));
+            format!("{s} {} {t}", r["type"].as_str().unwrap())
+        }))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn names_outside_ascii_survive_the_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("org.json");
+    std::fs::write(
+        &file,
+        r#"{"조직": [{"name": "개발팀", "성장률%": 5, "예산 (원)": 100,
+            "담당 부서": {"name": "인사팀", "인원/정원": 3},
+            "担当者": {"name": "田中", "年齢": 30},
+            "القسم": {"name": "المبيعات", "عدد": 7},
+            "manager": {"name": "Kim", "full name": "Kim A"}}]}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| -> Vec<u8> {
+        let out = cli(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let src = file.to_str().unwrap();
+    let graph: Value = serde_json::from_slice(&run(&["extract", src, "--offline"])).unwrap();
+    assert_eq!(relations(&graph).len(), 4, "{graph:#}");
+    for (format, ext) in [("turtle", "ttl"), ("json_ld", "jsonld")] {
+        let back = dir.path().join(format!("org.{ext}"));
+        std::fs::write(&back, run(&["extract", src, "--offline", "-f", format])).unwrap();
+        let back = run(&["extract", back.to_str().unwrap(), "--offline"]);
+        let back: Value = serde_json::from_slice(&back).unwrap();
+        assert_eq!(names_used(&back), names_used(&graph), "{format}");
+    }
+}
+
 #[tokio::test]
 async fn a_broken_line_is_skipped_and_named() {
     let lines: Vec<&str> = NTRIPLES.lines().take(5).collect();
