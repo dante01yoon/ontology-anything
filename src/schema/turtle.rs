@@ -763,11 +763,30 @@ pub fn looks_like_turtle(text: &str) -> bool {
         })
 }
 
+/// The name after the last `#`, `/` or `:` of an IRI, with its percent-escapes decoded:
+/// `urn:v:%EB%B6%80%EC%84%9C` is `부서`.
 pub(crate) fn local_name(iri: &str) -> String {
-    iri.rsplit(['#', '/', ':'])
-        .next()
-        .unwrap_or(iri)
-        .to_string()
+    percent_decode(iri.rsplit(['#', '/', ':']).next().unwrap_or(iri))
+}
+
+/// `%20` and the like decoded; a broken escape stays as written.
+pub(crate) fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 pub(crate) fn upper_snake(s: &str) -> String {
@@ -1461,8 +1480,8 @@ pub(crate) fn schema_from_triples(
     });
     let rel_name = |iri: &str| {
         if let Some((_, suffix)) = iri.rsplit_once(AUX_INVERSE_PREFIX) {
-            if suffix == local_name(iri) && !suffix.is_empty() {
-                return format!("{AUX_INVERSE_PREFIX}{suffix}");
+            if !suffix.is_empty() && !suffix.contains(['#', '/', ':']) {
+                return format!("{AUX_INVERSE_PREFIX}{}", local_name(iri));
             }
         }
         rel_names
@@ -2806,6 +2825,24 @@ pub(crate) fn to_snake(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_names_are_percent_decoded() {
+        for (iri, name) in [
+            ("urn:v:works_for", "works_for"),
+            ("urn:v:has_%EB%B6%80%EC%84%9C", "has_부서"),
+            ("urn:v:has_부서", "has_부서"),
+            ("http://e.org/v#%E6%8B%85%E5%BD%93", "担当"),
+            ("http://e.org/%D8%A7%D9%84", "ال"),
+            ("urn:v:R%26D%20A%2FB%3AC", "R&D A/B:C"),
+            ("urn:v:100%25", "100%"),
+            ("urn:v:100%", "100%"),
+            ("urn:v:a%zz", "a%zz"),
+            ("urn:v:%FF", "%FF"),
+        ] {
+            assert_eq!(local_name(iri), name, "{iri}");
+        }
+    }
 
     #[test]
     fn reads_classes_properties_and_subclasses() {
