@@ -56,7 +56,8 @@ pub fn table_entity_type(table: &str) -> String {
     out
 }
 
-/// `customer_id` -> `HAS_CUSTOMER`, `author_id` -> `HAS_AUTHOR`, `org` -> `ORG`.
+/// `customer_id` -> `HAS_CUSTOMER`, `author_id` -> `HAS_AUTHOR`, `org` -> `HAS_ORG`,
+/// `고객ID` -> `HAS_고객`.
 pub fn fk_relation_name(fk_col: &str, target_table: &str) -> String {
     let lower = fk_col.to_ascii_lowercase();
     let stem = lower
@@ -68,16 +69,9 @@ pub fn fk_relation_name(fk_col: &str, target_table: &str) -> String {
     } else {
         stem.to_string()
     };
-    let clean: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let clean = base
+        .replace(|c: char| !c.is_alphanumeric(), "_")
+        .to_uppercase();
     let clean = clean.trim_matches('_');
     if clean.is_empty() {
         "REFERENCES".to_string()
@@ -118,6 +112,10 @@ mod tests {
         assert_eq!(fk_relation_name("customer_id", "customers"), "HAS_CUSTOMER");
         assert_eq!(fk_relation_name("id", "authors"), "HAS_AUTHOR");
         assert_eq!(fk_relation_name("org", "orgs"), "HAS_ORG");
+        assert_eq!(fk_relation_name("고객ID", "고객"), "HAS_고객");
+        assert_eq!(fk_relation_name("담당 부서", "부서"), "HAS_담당_부서");
+        assert_eq!(fk_relation_name("équipe_id", "équipes"), "HAS_ÉQUIPE");
+        assert_eq!(fk_relation_name("--", "orgs"), "REFERENCES");
     }
 
     #[test]
