@@ -390,8 +390,17 @@ pub fn try_stream_jsonl_ordered(
         };
         // A nested object or array has no cell here: the full table parser reads nested
         // objects as dotted columns and counts arrays in `meta.warnings`.
-        if map.values().any(|v| v.is_object() || v.is_array()) {
-            tracing::debug!("JSONL row holds nested values; streaming path declined");
+        // So does a number `serde_json` gives with fewer digits than the source.
+        let lossy = |v: &serde_json::Value| {
+            v.is_f64() && crate::ir::number::may_have_lost_digits(&v.to_string())
+        };
+        if map
+            .values()
+            .any(|v| v.is_object() || v.is_array() || lossy(v))
+        {
+            tracing::debug!(
+                "JSONL row holds nested values or long numbers; streaming path declined"
+            );
             return None;
         }
         row_buf.clear();

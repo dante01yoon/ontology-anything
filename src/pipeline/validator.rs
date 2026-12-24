@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tracing::debug;
 
 use crate::ir::identity::name_form;
+use crate::ir::number::Num;
 use crate::ir::{temporal, Entity, Relation};
 use crate::pipeline::relation_counts::{self, CountRule};
 use crate::schema::{
@@ -1203,7 +1204,7 @@ fn check_constraint(
 /// booleans as `false < true`, other text as text.
 #[derive(Debug, PartialEq, PartialOrd)]
 enum Ordered {
-    Number(f64),
+    Number(Num),
     Boolean(bool),
     Date(chrono::NaiveDate),
     DateTime(chrono::NaiveDateTime),
@@ -1215,7 +1216,7 @@ enum Ordered {
 fn ordered(v: &Value) -> Option<Ordered> {
     use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
     Some(match v {
-        Value::Number(n) => Ordered::Number(n.as_f64()?),
+        Value::Number(n) => Ordered::Number(Num::of_json(n)?),
         Value::Bool(b) => Ordered::Boolean(*b),
         Value::String(s) => {
             let t = s.trim();
@@ -1299,13 +1300,13 @@ pub(crate) fn in_range(v: &Value, params: &Value) -> bool {
     };
     let ok = |bound: &Value, cmp: &dyn Fn(Ordering) -> bool| -> bool {
         match (v, bound) {
-            (Value::Number(a), Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
+            (Value::Number(a), Value::Number(b)) => match (Num::of_json(a), Num::of_json(b)) {
                 (Some(a), Some(b)) => a.partial_cmp(&b).map(cmp).unwrap_or(false),
                 _ => true,
             },
             (Value::String(a), Value::String(b)) => cmp(a.as_str().cmp(b.as_str())),
-            (Value::String(a), Value::Number(b)) => match (a.trim().parse::<f64>(), b.as_f64()) {
-                (Ok(a), Some(b)) => a.partial_cmp(&b).map(cmp).unwrap_or(false),
+            (Value::String(_), Value::Number(b)) => match (Num::of_value(v), Num::of_json(b)) {
+                (Some(a), Some(b)) => a.partial_cmp(&b).map(cmp).unwrap_or(false),
                 _ => false,
             },
             _ => true,
@@ -1387,6 +1388,18 @@ mod tests {
             json!({"id": id, "type": ty, "source_id": s, "target_id": t, "properties": props}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn bounds_tell_neighbouring_integers_apart() {
+        let (at, above) = (json!(9007199254740992_i64), json!(9007199254740993_i64));
+        let max = json!({ "max": 9007199254740992_i64 });
+        assert!(in_range(&at, &max) && !in_range(&above, &max));
+        assert!(!in_range(&json!("9007199254740993"), &max));
+        assert!(!in_range(&above, &json!({ "max": 9007199254740992.0 })));
+        assert!(!in_range(&json!(u64::MAX - 1), &json!({ "min": u64::MAX })));
+        assert!(less_than_holds(&at, &above, false) && !less_than_holds(&above, &at, true));
+        assert!(in_range(&json!(1.5), &json!({ "min": 1, "max": 2 })));
     }
 
     #[test]

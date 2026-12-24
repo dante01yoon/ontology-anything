@@ -26,8 +26,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     decimal_comma_column, declared_unit, fold, held_relation_value, normalize_properties_in,
-    parse_number, read_number, relation_values, temporal_kind, ContextUnits, SchemaIndex,
-    ValueReject,
+    read_number, relation_values, temporal_kind, ContextUnits, SchemaIndex, ValueReject,
 };
 use crate::ir::temporal::{self, DayMonthOrder};
 use crate::ir::{Entity, HeldFact, HeldReason, Modality, OntologyIR, Provenance, Relation};
@@ -459,16 +458,7 @@ enum CellRead {
 /// text and the declared type decides (a date the calendar lacks is left out).
 fn cell_value(c: &Cell, read: CellRead) -> Value {
     match read {
-        // A unit beside the digits (`3,5 kg`) stays for the declared unit to read.
-        CellRead::DecimalComma
-            if units::read_measure(&c.value, true).is_some_and(|m| m.unit.is_some()) =>
-        {
-            Value::String(c.value.clone())
-        }
-        CellRead::DecimalComma => match read_number(&c.value, true) {
-            Some((n, _)) => serde_json::json!(n),
-            None => Value::String(c.value.clone()),
-        },
+        CellRead::DecimalComma => decimal_comma_value(&c.value),
         CellRead::Temporal { datetime, order } if order != DayMonthOrder::Unknown => {
             let raw = Value::String(c.value.clone());
             temporal::read_value(&raw, datetime, order)
@@ -476,6 +466,30 @@ fn cell_value(c: &Cell, read: CellRead) -> Value {
                 .unwrap_or(raw)
         }
         _ => Value::String(c.value.clone()),
+    }
+}
+
+/// A cell of a decimal-comma column as what reads it next understands it, which settles
+/// `1,234` by a decimal point: its number, or its text with a decimal point where a unit or
+/// a multiplier stands beside the digits (`1,234 kg`, `1,234M`) or a JSON number does not
+/// hold them. Text that means the same either way stays as written.
+fn decimal_comma_value(text: &str) -> Value {
+    if let Some(m) = units::read_measure(text, true).filter(|m| m.unit.is_some()) {
+        let same = units::read_measure(text, false)
+            .is_some_and(|p| p.value.plain_text() == m.value.plain_text());
+        return Value::String(if same {
+            text.to_string()
+        } else {
+            text.replacen(m.digits, &m.unsigned_text(), 1)
+        });
+    }
+    match read_number(text, true) {
+        Some((n, _)) if !n.rounded => n
+            .num
+            .to_json(false)
+            .unwrap_or_else(|_| Value::String(n.plain_text())),
+        Some((n, _)) => Value::String(n.plain_text()),
+        None => Value::String(text.to_string()),
     }
 }
 
@@ -502,7 +516,15 @@ fn column_read(
             order,
         };
     }
-    if def.is_some_and(is_number) && decimal_comma_column(values()) {
+    // `2,5 kg` proves a decimal comma as `2,5` does.
+    let measured = || {
+        values()
+            .filter_map(|v| units::read_measure(v, false))
+            .map(|m| m.digits)
+    };
+    if def.is_some_and(is_number)
+        && (decimal_comma_column(values()) || decimal_comma_column(measured()))
+    {
         CellRead::DecimalComma
     } else {
         CellRead::Text
@@ -1435,7 +1457,7 @@ fn is_pivot(t: &Table) -> bool {
         for c in row.iter().skip(1).flatten() {
             all += 1;
             let words = c.value.chars().any(char::is_alphabetic);
-            if !words && parse_number(&c.value).is_some() {
+            if !words && read_number(&c.value, false).is_some() {
                 num += 1;
             }
         }

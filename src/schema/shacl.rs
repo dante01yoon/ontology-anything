@@ -33,8 +33,9 @@
 //! A pattern's leading inline flags (`(?i)`) move to `sh:flags`, and [`xpath_unread`]
 //! names the syntax MOL's XPath regex does not read, which the writers warn about.
 
+use crate::ir::number;
 use serde::Serialize;
-use serde_json::{json, Map, Number, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tracing::debug;
 
@@ -360,12 +361,14 @@ fn literal_json(t: &Term) -> Option<Value> {
     let kind = datatype.as_deref().and_then(|d| d.strip_prefix(XSD));
     let num = match kind {
         Some(k) if xsd_type(&format!("{XSD}{k}")) == Some("integer") => {
-            v.parse::<i64>().ok().map(Number::from)
+            number::parse(v).and_then(|p| number::fitting(&p, true))
         }
-        Some("decimal" | "double" | "float") => v.parse::<f64>().ok().and_then(Number::from_f64),
+        Some("decimal" | "double" | "float") => {
+            number::parse(v).and_then(|p| number::fitting(&p, false))
+        }
         _ => None,
     };
-    Some(num.map(Value::Number).unwrap_or_else(|| json!(value)))
+    Some(num.unwrap_or_else(|| json!(value)))
 }
 
 fn count_of(t: &Term) -> Option<u64> {

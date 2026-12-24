@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::json;
 use tracing::{debug, info, warn};
 
+use crate::ir::number;
 use crate::ir::{
     resolve_held_ends, Entity, ExtractionMeta, HeldEnds, HeldFact, HeldReason, Modality,
     OntologyIR, ProposedEntityType, ProposedExtensions, ProposedRelationType, Provenance, Relation,
@@ -563,15 +564,12 @@ fn apply_declared_units(
                             ))
                             .or_default() += 1;
                     }
-                    if let Some(n) = serde_json::Number::from_f64(value) {
-                        let int =
-                            matches!(pdef.prop_type.to_lowercase().as_str(), "integer" | "int");
-                        let n = match (int, value.fract() == 0.0 && value.abs() < 9.0e15) {
-                            (true, true) => serde_json::Number::from(value as i64),
-                            _ => n,
-                        };
-                        e.properties
-                            .insert(prop.clone(), serde_json::Value::Number(n));
+                    let int = matches!(pdef.prop_type.to_lowercase().as_str(), "integer" | "int");
+                    // A number no JSON number holds stays as the source wrote it.
+                    let fit =
+                        number::fitting(&value, int).or_else(|| number::fitting(&value, false));
+                    if let Some(n) = fit {
+                        e.properties.insert(prop.clone(), n);
                     }
                 }
                 Check::Mismatch {

@@ -23,6 +23,7 @@ use std::time::Instant;
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
+use crate::ir::number;
 use crate::ir::{
     stable_entity_id, stable_relation_id, DocLocator, Entity, Modality, Provenance, Relation,
 };
@@ -914,15 +915,21 @@ fn widths(raw: &RawTable) -> Vec<(usize, usize)> {
 
 /// The profile sample of a table: at most [`PROFILE_ROWS`] rows, column-major, without its
 /// total and footnote rows, which are returned by row number. The rows past the sample are
-/// read only to find those rows.
-fn sample(src: &Source<'_>) -> (RawTable, BTreeMap<usize, LeftOut>) {
+/// read only to find those rows and, per column, a number no JSON number holds (`true`):
+/// one keeps the whole column as text.
+fn sample(src: &Source<'_>) -> (RawTable, BTreeMap<usize, LeftOut>, Vec<bool>) {
     let n = src.headers.len();
     let mut values: Vec<Vec<Option<String>>> = vec![Vec::new(); n];
     let mut rows = 0usize;
     let mut truncated = false;
     let mut scan = RowScan::default();
+    let mut past_json = vec![false; n];
     src.each_row(|row, _| {
         scan.push(row);
+        for (past, cell) in past_json.iter_mut().zip(row) {
+            let long = |c: &Cell| number::is_past_json(c.value.trim());
+            *past = *past || cell.as_ref().is_some_and(long);
+        }
         if rows >= PROFILE_ROWS {
             truncated = true;
             return true;
@@ -956,7 +963,7 @@ fn sample(src: &Source<'_>) -> (RawTable, BTreeMap<usize, LeftOut>) {
         rows,
         truncated,
     };
-    (raw, left_out)
+    (raw, left_out, past_json)
 }
 
 /// Reads columns of formatted numbers as numbers (the shared profile, which OntologyBench
@@ -1078,7 +1085,14 @@ fn pick_name(
 }
 
 fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
-    let (raws, mut left_outs): (Vec<RawTable>, Vec<_>) = sources.iter().map(sample).unzip();
+    let mut raws: Vec<RawTable> = Vec::with_capacity(sources.len());
+    let mut left_outs = Vec::with_capacity(sources.len());
+    let mut past_json = Vec::with_capacity(sources.len());
+    for (raw, left, past) in sources.iter().map(sample) {
+        raws.push(raw);
+        left_outs.push(left);
+        past_json.push(past);
+    }
     let mut profiles: Vec<TableProfile> = raws.iter().map(profile::profile_table).collect();
     let mut numbers: Vec<_> = sources
         .iter()
@@ -1131,7 +1145,15 @@ fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
                     key = format!("{base}_{n}");
                     n += 1;
                 }
-                Some((key, prof.columns[i].datatype))
+                // Planned as the number it is (a key, never a name), written as text.
+                let dt = match prof.columns[i].datatype {
+                    Datatype::Integer | Datatype::Decimal if past_json[t][i] => {
+                        info!(table = %sources[t].name, column = %h, "column holds a number past every JSON number; kept as text");
+                        Datatype::String
+                    }
+                    dt => dt,
+                };
+                Some((key, dt))
             })
             .collect();
         let keys: Vec<String> = prof
@@ -1321,14 +1343,13 @@ fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
 // Emission
 // ---------------------------------------------------------------------------------------
 
+/// `v` as a JSON value of type `dt`; `None` when it is no such value, or a number no JSON
+/// number holds.
 pub(crate) fn typed(v: &str, dt: Datatype) -> Option<Value> {
     match dt {
-        Datatype::Integer => v.parse::<i64>().ok().map(Value::from),
-        Datatype::Decimal => v
-            .parse::<f64>()
-            .ok()
-            .and_then(serde_json::Number::from_f64)
-            .map(Value::Number),
+        Datatype::Integer | Datatype::Decimal => {
+            number::fitting(&number::parse(v)?, dt == Datatype::Integer)
+        }
         Datatype::Boolean => match v.to_ascii_lowercase().as_str() {
             "true" => Some(Value::Bool(true)),
             "false" => Some(Value::Bool(false)),
@@ -1647,6 +1668,8 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
         let mut at = 0usize;
         let mut left = LeftOutRows::default();
         let mut list_cells_split = 0usize;
+        // Per column: numbers written with more digits than a JSON number keeps.
+        let mut rounded = vec![0usize; plan.props.len()];
         let repair = src.each_row(|row, copied| {
             let k = at;
             at += 1;
@@ -1708,9 +1731,19 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 };
                 // A coded cell is its label; its evidence keeps the code as written.
                 let value = src.read(i, &c.value);
+                let value = value.trim();
                 let v = match &plan.nums[i] {
-                    Some(f) => f.value(value),
-                    None => typed(value.trim(), *dt),
+                    Some(f) if *dt != Datatype::String => f.value(value).map(|(v, near)| {
+                        rounded[i] += usize::from(near);
+                        v
+                    }),
+                    _ => {
+                        let numeric = matches!(dt, Datatype::Integer | Datatype::Decimal);
+                        rounded[i] += usize::from(numeric && number::is_rounded(value));
+                        // A number the sampled type cannot hold is kept, not dropped.
+                        typed(value, *dt)
+                            .or_else(|| numeric.then(|| number::value_or_text(value)).flatten())
+                    }
                 };
                 if let Some(v) = v {
                     properties.insert(key.clone(), v);
@@ -1841,6 +1874,10 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 "table {} has a header row but no data rows; only its schema was induced",
                 src.name
             ));
+        }
+        for (i, n) in rounded.into_iter().enumerate().filter(|(_, n)| *n > 0) {
+            let column = src.headers.get(i).map_or("", |h| h.trim());
+            notes.push(number::rounded_line(&format!("{}.{column}", src.name), n));
         }
         if list_cells_split > 0 {
             debug!(table = %src.name, cells = list_cells_split, "list cells read one entity per value");

@@ -2,24 +2,20 @@
 //! hold that keeps the dropped value with its quote, and the property fold that
 //! [`super::merge_parts`] applies across the parts of an input.
 
+use super::number::Num;
 use super::{HeldFact, HeldReason, Provenance};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
 /// True when `a` and `b` state the same value: equal JSON, a number and its text
-/// (`100000` and `"100000"`), or text equal after NFC, spacing and case folding.
+/// (`100000` and `"100000"`; integers to the last digit), or text equal after NFC, spacing and case folding.
 pub fn same_value(a: &Value, b: &Value) -> bool {
     if a == b {
         return true;
     }
-    let num = |v: &Value| match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
-    };
     if a.is_number() || b.is_number() {
-        if let (Some(x), Some(y)) = (num(a), num(b)) {
-            return (x - y).abs() < 1e-9;
+        if let (Some(x), Some(y)) = (Num::of_value(a), Num::of_value(b)) {
+            return x.same(y);
         }
     }
     let text = |v: &Value| {
@@ -287,6 +283,25 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn integers_are_the_same_only_to_the_last_digit() {
+        use crate::ir::same_value;
+        let same = |a: Value, b: Value| same_value(&a, &b) && same_value(&b, &a);
+        assert!(!same(
+            json!(1212345678901234561_i64),
+            json!(1212345678901234562_i64)
+        ));
+        assert!(!same(
+            json!(9007199254740992.0),
+            json!(9007199254740993_i64)
+        ));
+        assert!(!same(json!(u64::MAX), json!("18446744073709551614")));
+        assert!(same(json!(u64::MAX), json!("18446744073709551615")));
+        assert!(same(json!(100000), json!("100000")));
+        assert!(same(json!(100000), json!(100000.0)));
+        assert!(same(json!(0.3), json!(0.1 + 0.2)));
     }
 
     #[test]

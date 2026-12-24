@@ -4,6 +4,8 @@
 //! hallucinated. A model is asked at most once per document, and only to map headers
 //! the schema cannot map by itself.
 
+use crate::ir::number;
+use crate::schema::tree_induce::{json_text_value, yaml_text_value};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -286,8 +288,8 @@ fn nested_warning(text: &str, mime: &str) -> Option<String> {
         _ => {}
     };
     match kind {
-        StructuredKind::Json => root(serde_json::from_str(text).ok()?, &mut lost),
-        StructuredKind::Yaml => root(serde_yaml::from_str(text).ok()?, &mut lost),
+        StructuredKind::Json => root(json_text_value(text)?, &mut lost),
+        StructuredKind::Yaml => root(yaml_text_value(text)?, &mut lost),
         StructuredKind::Jsonl => {
             for (v, _) in jsonl_lines(text)?.items {
                 rows_in("", &v, &mut lost);
@@ -365,8 +367,87 @@ fn locate(chars: &[char], needle: &str, is_string: bool, from: usize) -> Option<
     None
 }
 
+/// A number of a JSON or YAML row as the source writes it. The parser gives the nearest
+/// `f64` (`s`), which may have lost digits past the 15th; the text is read after its own
+/// key, so of two neighbouring numbers each finds its own. `None` when the key is not found
+/// from `from` on.
+fn written_number(
+    chars: &[char],
+    key: &str,
+    s: &str,
+    from: usize,
+) -> Option<(String, usize, usize)> {
+    let near: f64 = s.parse().ok()?;
+    let key: Vec<char> = key.rsplit('.').next()?.chars().collect();
+    let skip = |mut i: usize, what: &dyn Fn(char) -> bool| {
+        while chars.get(i).is_some_and(|c| what(*c)) {
+            i += 1;
+        }
+        i
+    };
+    let mut i = from;
+    while i + key.len() < chars.len() {
+        let here = i;
+        i += 1;
+        if chars[here..here + key.len()] != key[..]
+            || (here > 0 && (chars[here - 1].is_alphanumeric() || chars[here - 1] == '_'))
+        {
+            continue;
+        }
+        let colon = skip(here + key.len(), &|c| {
+            c.is_whitespace() || matches!(c, '"' | '\'')
+        });
+        if chars.get(colon) != Some(&':') {
+            continue;
+        }
+        let start = skip(colon + 1, &char::is_whitespace);
+        let end = skip(start, &|c| {
+            c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E')
+        });
+        let raw: String = chars[start..end].iter().collect();
+        // The JSON reader may be one unit in the last place off.
+        if raw
+            .parse::<f64>()
+            .is_ok_and(|f| (f - near).abs() <= near.abs() * 1e-15)
+        {
+            return Some((raw, start, end));
+        }
+    }
+    None
+}
+
+/// The text of a scalar of a row, as the source writes it, and where it stands from `from`
+/// on: a number whose digits the parser may have lost, or a large one written another way
+/// (`1E+20`), is found by its key.
+fn place(
+    chars: &[char],
+    key: &str,
+    s: &str,
+    is_string: bool,
+    from: usize,
+    style: KeyStyle,
+) -> Option<(String, usize, usize)> {
+    let as_read = |quoted: bool| {
+        let (a, b) = match style {
+            KeyStyle::Json => locate(chars, s, quoted, from)?,
+            KeyStyle::Yaml => locate_raw(chars, s, from)?,
+        };
+        Some((s.to_string(), a, b))
+    };
+    if is_string {
+        // A number past `f64` or `i64` may come as text without quotes.
+        let bare = || number::parse(s).is_some().then(|| as_read(false)).flatten();
+        return as_read(true).or_else(bare);
+    }
+    let written = || written_number(chars, key, s, from);
+    if number::may_have_lost_digits(s) {
+        return written().or_else(|| as_read(false));
+    }
+    as_read(false).or_else(|| number::is_large(s).then(written).flatten())
+}
+
 pub fn parse_json(text: &str) -> Option<ParsedStructured> {
-    let root: Value = serde_json::from_str(text).ok()?;
+    let root: Value = json_text_value(text)?;
     let chars: Vec<char> = text.chars().collect();
     let mut tables = Vec::new();
     let unlocated = std::cell::Cell::new(0usize);
@@ -399,9 +480,9 @@ pub fn parse_json(text: &str) -> Option<ParsedStructured> {
             // Context cells: located once, shared by every row.
             let ctx_cells: Vec<Option<Cell>> = context
                 .iter()
-                .map(|(_, v)| {
+                .map(|(k, v)| {
                     let s = scalar_text(v)?;
-                    let (a, b) = locate(&chars, &s, v.is_string(), 0)?;
+                    let (s, a, b) = place(&chars, k, &s, v.is_string(), 0, KeyStyle::Json)?;
                     Some(Cell {
                         value: s,
                         char_start: a,
@@ -422,7 +503,8 @@ pub fn parse_json(text: &str) -> Option<ParsedStructured> {
                     let Some(col) = headers.iter().position(|h| *h == k) else {
                         continue;
                     };
-                    if let Some((a, b)) = locate(&chars, &s, is_str, *cursor) {
+                    if let Some((s, a, b)) = place(&chars, &k, &s, is_str, *cursor, KeyStyle::Json)
+                    {
                         row_end = row_end.max(b);
                         row[col] = (!s.trim().is_empty()).then_some(Cell {
                             value: s,
@@ -510,8 +592,8 @@ fn jsonl_lines(text: &str) -> Option<JsonlLines> {
         if t.is_empty() {
             continue;
         }
-        match serde_json::from_str::<Value>(t) {
-            Ok(v) if v.is_object() => items.push((v, start)),
+        match json_text_value(t) {
+            Some(v) if v.is_object() => items.push((v, start)),
             _ => {
                 skipped += 1;
                 if skipped_lines.len() < MAX_SKIPPED_NAMED {
@@ -580,7 +662,7 @@ pub fn parse_jsonl(text: &str) -> Option<ParsedStructured> {
             let Some(col) = headers.iter().position(|h| *h == k) else {
                 continue;
             };
-            if let Some((a, b)) = locate(&chars, &s, is_str, cursor) {
+            if let Some((s, a, b)) = place(&chars, &k, &s, is_str, cursor, KeyStyle::Json) {
                 row_end = row_end.max(b);
                 row[col] = (!s.trim().is_empty()).then_some(Cell {
                     value: s,
@@ -687,7 +769,7 @@ fn locate_raw(chars: &[char], needle: &str, from: usize) -> Option<(usize, usize
 
 /// Parses structured YAML (sequence of mappings, or mapping with context scalars + sequence of mappings).
 pub fn parse_yaml(text: &str) -> Option<ParsedStructured> {
-    let root: Value = serde_yaml::from_str(text).ok()?;
+    let root: Value = yaml_text_value(text)?;
     let chars: Vec<char> = text.chars().collect();
     let mut tables = Vec::new();
     let unlocated = std::cell::Cell::new(0usize);
@@ -715,9 +797,9 @@ pub fn parse_yaml(text: &str) -> Option<ParsedStructured> {
             headers[ctx_n..].sort_by_key(|k| first_at(k));
             let ctx_cells: Vec<Option<Cell>> = context
                 .iter()
-                .map(|(_, v)| {
+                .map(|(k, v)| {
                     let s = scalar_text(v)?;
-                    let (a, b) = locate_raw(&chars, &s, 0)?;
+                    let (s, a, b) = place(&chars, k, &s, v.is_string(), 0, KeyStyle::Yaml)?;
                     Some(Cell {
                         value: s,
                         char_start: a,
@@ -734,11 +816,12 @@ pub fn parse_yaml(text: &str) -> Option<ParsedStructured> {
                 let mut row_end = *cursor;
                 let mut leaves = Vec::new();
                 flatten_values("", it, &mut leaves);
-                for (k, s, _) in leaves {
+                for (k, s, is_str) in leaves {
                     let Some(col) = headers.iter().position(|h| *h == k) else {
                         continue;
                     };
-                    if let Some((a, b)) = locate_raw(&chars, &s, *cursor) {
+                    if let Some((s, a, b)) = place(&chars, &k, &s, is_str, *cursor, KeyStyle::Yaml)
+                    {
                         row_end = row_end.max(b);
                         row[col] = (!s.trim().is_empty()).then_some(Cell {
                             value: s,

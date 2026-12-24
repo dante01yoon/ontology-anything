@@ -99,7 +99,7 @@ fn patterns() -> &'static [(Datatype, Regex)] {
     P.get_or_init(|| {
         vec![
             (Datatype::Boolean, re(r"^(?i:true|false)$")),
-            (Datatype::Integer, re(r"^[+-]?(0|[1-9]\d{0,17})$")),
+            (Datatype::Integer, re(r"^[+-]?(0|[1-9]\d*)$")),
             (Datatype::Decimal, re(r"^[+-]?((0|[1-9]\d*)(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")),
             (
                 Datatype::Date,

@@ -17,6 +17,7 @@
 //! A rule already in `constraints` is not added twice; `enum` that differs from
 //! `enum_values`, or a minimum above the maximum, fails with the property's path.
 
+use crate::ir::number::Num;
 use serde_json::{json, Map, Value};
 
 /// Property keys [`desugar_inline_rules`] compiles away.
@@ -316,7 +317,7 @@ fn bound_value(k: &str, v: &Value, path: &str) -> Result<(), String> {
 /// `a` > `b` (`or_equal`: `a` >= `b`) for two numbers or two ISO dates.
 fn above(a: &Value, b: &Value, or_equal: bool) -> Option<bool> {
     let ord = match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?)?,
+        (Value::Number(x), Value::Number(y)) => Num::of_json(x)?.partial_cmp(&Num::of_json(y)?)?,
         (Value::String(x), Value::String(y)) => x.cmp(y),
         _ => return None,
     };
