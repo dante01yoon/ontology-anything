@@ -196,6 +196,19 @@ pub fn value_text(v: &Value) -> String {
     }
 }
 
+/// Digits as an integer, or as the text written past `u64`: `f64` would round them.
+fn whole(t: &str) -> Option<Value> {
+    let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let int = t.parse::<i64>().map(Value::from);
+    Some(
+        int.or_else(|_| t.parse::<u64>().map(Value::from))
+            .unwrap_or_else(|_| Value::from(t)),
+    )
+}
+
 /// `raw` typed as a GraphML, GEXF or Neo4j CSV attribute type (`int`, `long`, `float`,
 /// `double`, `boolean`, `string`...). Text that does not parse stays text; a string that
 /// is a JSON list (`["a","b"]`, how this engine writes lists) becomes the list.
@@ -207,9 +220,9 @@ pub fn typed(raw: &str, ty: &str) -> Value {
             .map(Value::from)
             .unwrap_or_else(|_| Value::from(raw)),
         "float" | "double" | "number" => {
-            if let Ok(i) = t.parse::<i64>() {
-                // `1` in a double column is still the number one.
-                return Value::from(i);
+            // `1` in a double column is still the number one.
+            if let Some(i) = whole(t) {
+                return i;
             }
             t.parse::<f64>()
                 .ok()
@@ -972,10 +985,7 @@ fn gml_tokens(text: &str) -> Result<Vec<(GmlTok, usize)>, String> {
                         break;
                     }
                 }
-                let v = s
-                    .parse::<i64>()
-                    .map(Value::from)
-                    .ok()
+                let v = whole(&s)
                     .or_else(|| {
                         s.parse::<f64>()
                             .ok()
@@ -1492,10 +1502,7 @@ impl<'a> DotReader<'a> {
             }
             DTok::Num(n) => {
                 self.i += 1;
-                let v = n
-                    .parse::<i64>()
-                    .map(Value::from)
-                    .ok()
+                let v = whole(&n)
                     .or_else(|| {
                         n.parse::<f64>()
                             .ok()

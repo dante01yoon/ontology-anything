@@ -44,6 +44,7 @@ use tracing::{debug, info, warn};
 use crate::bench::prices::PriceTable;
 use crate::error::{EngineError, Result};
 use crate::ir::identity::{normalize as norm_text, Groups};
+use crate::ir::number::{self, Parsed};
 use crate::ir::temporal::{self, DayMonthOrder};
 use crate::ir::{conflict_hold, nfc_value, same_value};
 use crate::ir::{
@@ -455,6 +456,8 @@ pub(crate) struct SchemaIndex<'a> {
     /// Values read against a declared `unit`, per type, property, written unit, declared
     /// unit and whether they were held: one `meta.warnings` line each.
     unit_counts: std::sync::Mutex<units::Counts>,
+    /// Numbers let in as the nearest one a JSON number holds, per type and property.
+    rounded: std::sync::Mutex<BTreeMap<(String, String), usize>>,
 }
 
 type ReadRejects = BTreeMap<(String, String, &'static str, &'static str), usize>;
@@ -491,6 +494,7 @@ impl<'a> SchemaIndex<'a> {
             relation_by_fold,
             read_rejects: Default::default(),
             unit_counts: Default::default(),
+            rounded: Default::default(),
         }
     }
 
@@ -524,18 +528,30 @@ impl<'a> SchemaIndex<'a> {
     }
 
     /// `<Type>.<property>: N value(s) not read as date (invalid_date)` and
-    /// `... not read as number (range)` lines, drained.
+    /// `... not read as number (range)` lines, and those of [`Self::count_rounded`], drained.
     pub(crate) fn read_warnings(&self) -> Vec<String> {
-        let Ok(mut m) = self.read_rejects.lock() else {
+        let (Ok(mut m), Ok(mut rounded)) = (self.read_rejects.lock(), self.rounded.lock()) else {
             return Vec::new();
         };
+        let rounded = std::mem::take(&mut *rounded)
+            .into_iter()
+            .map(|((ty, prop), n)| number::rounded_line(&format!("{ty}.{prop}"), n));
         std::mem::take(&mut *m)
             .into_iter()
             .map(|((ty, prop, kind, why), n)| {
                 info!(ty = %ty, property = %prop, kind, reason = why, count = n, "values not read as their declared type were held");
                 format!("{ty}.{prop}: {n} value(s) not read as {kind} ({why})")
             })
+            .chain(rounded)
             .collect()
+    }
+
+    /// Counts a value of `ty.prop` with more digits than the number let in for it.
+    fn count_rounded(&self, ty: &str, prop: &str) {
+        debug!(ty, property = prop, "number rounded to the nearest one");
+        if let Ok(mut m) = self.rounded.lock() {
+            *m.entry((ty.to_string(), prop.to_string())).or_default() += 1;
+        }
     }
 
     fn entity_type(&self, raw: &str) -> Option<&'a EntityTypeDef> {
@@ -664,15 +680,16 @@ fn is_grouped(digits: &str, sep: char) -> bool {
 
 /// Multiplier words written after the digits: `12k`, `1.5M`, `3bn`, `5천`, `1.5만`, `3억`,
 /// `2조`. A lone `B` is no multiplier: `4B` may be bytes as well as billions.
-const MULTIPLIERS: &[(&str, f64)] = &[
-    ("bn", 1e9),
-    ("k", 1e3),
-    ("K", 1e3),
-    ("M", 1e6),
-    ("천", 1e3),
-    ("만", 1e4),
-    ("억", 1e8),
-    ("조", 1e12),
+/// Each with its power of ten, applied to the digits, so `1.2345M` stays exact.
+const MULTIPLIERS: &[(&str, i64)] = &[
+    ("bn", 9),
+    ("k", 3),
+    ("K", 3),
+    ("M", 6),
+    ("천", 3),
+    ("만", 4),
+    ("억", 8),
+    ("조", 12),
 ];
 
 /// Words that write two numbers as a range: `10~20`, `10 – 20`, `12 to 15`.
@@ -688,12 +705,13 @@ fn is_group_space(c: char) -> bool {
 /// that fit both marks: `1,200` and `1.200` are 1.2 and 1200 when set, else 1200 and 1.2.
 /// `None` for what reads as a number neither way (`1,2,3`), and for anything but a number:
 /// see [`read_number_checked`].
-pub(crate) fn read_number(s: &str, decimal_comma: bool) -> Option<(f64, bool)> {
+pub(crate) fn read_number(s: &str, decimal_comma: bool) -> Option<(Parsed, bool)> {
     read_number_checked(s, decimal_comma).ok()
 }
 
 /// [`read_number`] that tells why a value is no number: `range` (`10~20`),
-/// `ambiguous_sign` (`500 CR`, `7 DR`), `not_a_number` (`1/2`, `0x10`, `v2.1`, `4B`).
+/// `ambiguous_sign` (`500 CR`, `7 DR`), `out_of_range` (`1e400`, digits past `i128`),
+/// `not_a_number` (`1/2`, `0x10`, `v2.1`, `4B`).
 ///
 /// A whitelist: around the digits only a sign (`+`, `-`, `−`, `△`, `▲`), accounting
 /// brackets, one currency or `%` ([`crate::schema::table_rows::split_affixes`], shared with
@@ -703,24 +721,25 @@ pub(crate) fn read_number(s: &str, decimal_comma: bool) -> Option<(f64, bool)> {
 pub(crate) fn read_number_checked(
     s: &str,
     decimal_comma: bool,
-) -> std::result::Result<(f64, bool), &'static str> {
+) -> std::result::Result<(Parsed, bool), &'static str> {
     let a = crate::schema::table_rows::split_affixes(s);
     let mut body = a.body;
-    let mut scale = 1.0;
-    for (word, factor) in MULTIPLIERS {
+    let mut scale = 0;
+    for (word, power) in MULTIPLIERS {
         if let Some(rest) = body.strip_suffix(word).map(str::trim_end) {
             if rest.ends_with(|c: char| c.is_ascii_digit()) {
                 body = rest;
-                scale = *factor;
+                scale = *power;
                 break;
             }
         }
     }
-    match plain_number(body, decimal_comma) {
-        Some((n, proves)) => {
-            let n = n * scale;
-            Ok((if a.negative { -n } else { n }, proves))
+    match plain_number(body, decimal_comma, scale) {
+        // Whole digits past `i128` are read as nothing, not as the nearest number.
+        Some((n, _)) if !n.num.as_f64().is_finite() || (n.digits_only && !n.num.is_integer()) => {
+            Err(number::OUT_OF_RANGE)
         }
+        Some((n, proves)) => Ok((if a.negative { n.negated() } else { n }, proves)),
         None => Err(unread_number_why(body)),
     }
 }
@@ -730,14 +749,14 @@ fn unread_number_why(body: &str) -> &'static str {
     let lower = body.to_lowercase();
     for mark in ["cr", "dr"] {
         if let Some(rest) = lower.strip_suffix(mark) {
-            if plain_number(rest.trim_end(), false).is_some() {
+            if plain_number(rest.trim_end(), false, 0).is_some() {
                 return "ambiguous_sign";
             }
         }
     }
     let side = |t: &str| {
         let a = crate::schema::table_rows::split_affixes(t);
-        plain_number(a.body, false).is_some()
+        plain_number(a.body, false, 0).is_some()
     };
     for mark in RANGE_MARKS {
         if let Some((from, to)) = body.split_once(mark) {
@@ -750,8 +769,8 @@ fn unread_number_why(body: &str) -> &'static str {
 }
 
 /// Digits grouped by `.`, `,` or spaces, with one decimal mark and an optional exponent,
-/// and nothing else. A mark after the digits is punctuation (`In 2024,`).
-fn plain_number(body: &str, decimal_comma: bool) -> Option<(f64, bool)> {
+/// and nothing else, times 10^`power`. A mark after the digits is punctuation (`In 2024,`).
+fn plain_number(body: &str, decimal_comma: bool, power: i64) -> Option<(Parsed, bool)> {
     let (mantissa, exponent) = body.split_at(body.find(['e', 'E']).unwrap_or(body.len()));
     if !exponent.is_empty() {
         let digits = exponent[1..]
@@ -778,7 +797,7 @@ fn plain_number(body: &str, decimal_comma: bool) -> Option<(f64, bool)> {
         mantissa
     };
     let ungrouped = |whole: &str| whole.replace(['.', ','], "");
-    let (number, proves_comma) = match (body.matches('.').count(), body.matches(',').count()) {
+    let (digits, proves_comma) = match (body.matches('.').count(), body.matches(',').count()) {
         (0, 0) => (body.to_string(), false),
         (1, 0) if decimal_comma && is_grouped(body, '.') => (ungrouped(body), false),
         (1, 0) => (body.to_string(), false),
@@ -798,7 +817,7 @@ fn plain_number(body: &str, decimal_comma: bool) -> Option<(f64, bool)> {
             (format!("{}.{fraction}", ungrouped(whole)), comma)
         }
     };
-    let value = format!("{number}{exponent}").parse::<f64>().ok()?;
+    let value = number::parse_scaled(&format!("{digits}{exponent}"), power)?;
     Some((value, proves_comma))
 }
 
@@ -821,24 +840,28 @@ fn space_grouped(s: &str) -> Option<String> {
 }
 
 /// `(number, why)` or `(integer, why)` when `v`, a value of a property declared `prop_type`,
-/// is written as text that reads as no such number: `range`, `ambiguous_sign`,
-/// `not_a_number`, or `not_integer` for an integer property's `1.5`.
+/// reads as no such number: `range`, `ambiguous_sign`, `not_a_number`, `out_of_range`, or
+/// `not_integer` for an integer property's `1.5`.
 fn unread_number(prop_type: &str, v: &Value) -> Option<(&'static str, &'static str)> {
     let kind = match prop_type.to_lowercase().as_str() {
         "integer" | "int" => "integer",
         "number" | "float" => "number",
         _ => return None,
     };
-    let why = match read_number_checked(v.as_str()?, false) {
-        Err(why) => why,
-        Ok((n, _)) if kind == "integer" && n.fract() != 0.0 => "not_integer",
-        Ok(_) => return None,
-    };
-    Some((kind, why))
+    Some((kind, typed_number(v, kind == "integer")?.err()?))
 }
 
-fn parse_number(s: &str) -> Option<f64> {
-    read_number(s, false).map(|(n, _)| n)
+/// The JSON number of `v` for an `integer` or `number` property, or why it is none.
+/// `None` when `v` is neither a number nor text.
+fn typed_number(v: &Value, integer: bool) -> Option<std::result::Result<Value, &'static str>> {
+    match v {
+        Value::Number(n) if !integer || n.is_i64() || n.is_u64() => Some(Ok(v.clone())),
+        Value::Number(n) => Some(number::integer_of_float(n)),
+        Value::String(s) => {
+            Some(read_number_checked(s, false).and_then(|(n, _)| n.num.to_json(integer)))
+        }
+        _ => None,
+    }
 }
 
 /// True when some value of a column proves a decimal comma, so the column's `1,200` and
@@ -863,22 +886,8 @@ fn coerce_checked(v: Value, p: &PropertyDef) -> std::result::Result<Value, &'sta
     }
     let ty = p.prop_type.to_lowercase();
     let out = match ty.as_str() {
-        "integer" | "int" => match &v {
-            Value::Number(n) if n.is_i64() || n.is_u64() => Some(v),
-            Value::Number(n) => n
-                .as_f64()
-                .filter(|f| f.fract() == 0.0)
-                .map(|f| json!(f as i64)),
-            Value::String(s) => parse_number(s)
-                .filter(|f| f.fract() == 0.0)
-                .map(|f| json!(f as i64)),
-            _ => None,
-        },
-        "number" | "float" => match &v {
-            Value::Number(_) => Some(v),
-            Value::String(s) => parse_number(s).map(|f| json!(f)),
-            _ => None,
-        },
+        "integer" | "int" => typed_number(&v, true).and_then(|r| r.ok()),
+        "number" | "float" => typed_number(&v, false).and_then(|r| r.ok()),
         "boolean" | "bool" => match &v {
             Value::Bool(_) => Some(v),
             Value::String(s) => match s.trim().to_lowercase().as_str() {
@@ -1044,12 +1053,20 @@ pub(crate) fn declared_unit(def: &PropertyDef) -> Option<&'static units::Unit> {
         .and_then(units::lookup)
 }
 
+/// True when `v` is a number in text with more digits than its JSON number keeps.
+fn is_rounded(v: &Value) -> bool {
+    v.as_str()
+        .and_then(|s| read_number(s, false))
+        .is_some_and(|(n, _)| n.rounded)
+}
+
 /// The number of `v` (`3.5 h` -> 3.5, `3 lb` -> 3) for a number property with no unit this
 /// engine converts to (none declared, or `unit: widgets`), when `v` is no plain number but
 /// a number beside a unit this engine knows. A one-letter unit glued to the digits is left
-/// out: `4B` may be bytes as well as billions. Anything else (`10~20 h`, `3x4`) reads by the
+/// out, and so is `B` however it is written: `4B` and `4 B` may be bytes as well as
+/// billions. Anything else (`10~20 h`, `3x4`) reads by the
 /// declared type alone.
-fn unconverted_measure(def: &PropertyDef, v: &Value) -> Option<f64> {
+fn unconverted_measure(def: &PropertyDef, v: &Value) -> Option<Parsed> {
     let numeric = matches!(
         def.prop_type.to_lowercase().as_str(),
         "number" | "float" | "integer" | "int"
@@ -1061,7 +1078,9 @@ fn unconverted_measure(def: &PropertyDef, v: &Value) -> Option<f64> {
     let m = units::read_measure(s, false)?;
     let unit = m.unit?;
     units::lookup(unit)?;
-    if unit.chars().count() < 2 && !s.trim().contains(char::is_whitespace) {
+    if unit.eq_ignore_ascii_case("b")
+        || (unit.chars().count() < 2 && !s.trim().contains(char::is_whitespace))
+    {
         return None;
     }
     debug!(property = ?def.unit, unit, "number read beside a unit; no conversion");
@@ -1120,7 +1139,7 @@ fn normalize_properties_in(
                             if from != unit.symbol {
                                 idx.count_unit(type_name, name, from, unit.symbol, false);
                             }
-                            read = json!(value);
+                            read = Value::String(value.plain_text());
                         }
                         units::Check::Mismatch {
                             written,
@@ -1135,13 +1154,16 @@ fn normalize_properties_in(
                 } else if let Some(n) = unconverted_measure(def, &v) {
                     // No unit to convert to (none declared, or one this engine does not
                     // know): the number beside a known unit is kept as written.
-                    read = json!(n);
+                    read = Value::String(n.plain_text());
                 }
                 match coerce_checked(read.clone(), def) {
                     Ok(cv) => {
                         let cv = idx.snap_constraint_enum(type_name, name, cv);
                         match idx.value_check(type_name, name, &cv) {
                             Ok(()) => {
+                                if cv.is_number() && is_rounded(&read) {
+                                    idx.count_rounded(type_name, name);
+                                }
                                 out.insert((*name).clone(), cv);
                             }
                             Err((rule, extra)) => {
@@ -4725,7 +4747,8 @@ mod tests {
             ("12,00.5", None),
             ("n/a", None),
         ] {
-            assert_eq!(parse_number(text), want, "{text}");
+            let read = read_number(text, false).map(|(n, _)| n.num.as_f64());
+            assert_eq!(read, want, "{text}");
         }
         for (text, want) in [
             ("1,200", 1.2),
@@ -4733,7 +4756,11 @@ mod tests {
             ("1.5", 1.5),
             ("1,200.50", 1200.5),
         ] {
-            assert_eq!(read_number(text, true).unwrap().0, want, "{text}");
+            assert_eq!(
+                read_number(text, true).unwrap().0.num.as_f64(),
+                want,
+                "{text}"
+            );
         }
         assert!(decimal_comma_column(["1,200", "2,5", "15"]));
         assert!(!decimal_comma_column(["1,200", "1.200", "15"]));
@@ -4763,7 +4790,7 @@ mod tests {
             ("2e-3", 0.002),
         ] {
             assert_eq!(
-                read_number_checked(text, false).map(|r| r.0),
+                read_number_checked(text, false).map(|r| r.0.num.as_f64()),
                 Ok(want),
                 "{text}"
             );
@@ -4803,10 +4830,12 @@ mod tests {
             ("3 lb", Some(3.0)),
             ("3lb", Some(3.0)),
             ("4B", None),
+            ("4 B", None),
             ("10~20 h", None),
             ("12", None),
         ] {
-            assert_eq!(unconverted_measure(&plain, &json!(text)), want, "{text}");
+            let read = unconverted_measure(&plain, &json!(text)).map(|n| n.num.as_f64());
+            assert_eq!(read, want, "{text}");
         }
         assert_eq!(
             unread_number("number", &json!("10~20")),

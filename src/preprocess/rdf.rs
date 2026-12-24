@@ -25,6 +25,7 @@ use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use crate::error::{EngineError, Result};
+use crate::ir::number;
 use crate::ir::{
     is_stable_id, stable_entity_id, stable_relation_id, DocLocator, Entity, Modality, Provenance,
     Relation,
@@ -621,8 +622,7 @@ fn literal_value(value: &str, datatype: Option<&str>) -> Value {
             .trim()
             .parse::<f64>()
             .ok()
-            .and_then(serde_json::Number::from_f64)
-            .map(Value::Number)
+            .and_then(|_| number::fitting(&number::parse(value)?, false))
             .unwrap_or_else(|| Value::from(value)),
         Some("boolean") => match value.trim() {
             "true" | "1" => Value::Bool(true),

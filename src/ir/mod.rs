@@ -9,6 +9,7 @@ mod conflict;
 pub(crate) mod identity;
 pub use conflict::{conflict_hold, same_value};
 pub mod known;
+pub mod number;
 pub mod temporal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

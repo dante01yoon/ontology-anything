@@ -15,6 +15,7 @@
 //! * Converted values are rounded to 12 significant digits, so `1500 g` is `1.5 kg`, not
 //!   `1.5000000000000002`.
 
+use crate::ir::number::{self, Parsed};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -97,6 +98,17 @@ impl Unit {
             "unit"
         };
         format!("http://qudt.org/vocab/{space}/{}", self.qudt)
+    }
+}
+
+impl Unit {
+    /// [`Self::convert`] of a number as read: unchanged, every digit of it, when no
+    /// conversion is needed.
+    pub fn convert_read(&self, n: &Parsed, to: &Unit) -> Option<Parsed> {
+        if std::ptr::eq(self, to) {
+            return Some(n.clone());
+        }
+        number::parse(&format!("{:e}", self.convert(n.num.as_f64(), to)?))
     }
 }
 
@@ -889,9 +901,19 @@ pub fn header_unit(header: &str) -> Option<&'static Unit> {
 /// A number as written with its unit: `3 lb`, `72kg`, `-40 °F`, `₩1,200`, `USD 5`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Measure<'a> {
-    pub value: f64,
+    pub value: Parsed,
+    /// The digits as written, without a sign.
+    pub digits: &'a str,
     /// The unit text beside the digits as written (`lb`, `₩`), `None` for a bare number.
     pub unit: Option<&'a str>,
+}
+
+impl Measure<'_> {
+    /// [`Self::digits`] with a decimal point and no grouping.
+    pub fn unsigned_text(&self) -> String {
+        let text = self.value.plain_text();
+        text.strip_prefix('-').unwrap_or(&text).to_string()
+    }
 }
 
 /// Reads `s` as a number with at most one unit before or after it. `decimal_comma`
@@ -930,13 +952,13 @@ pub fn read_measure(s: &str, decimal_comma: bool) -> Option<Measure<'_>> {
     // Sign, digits with grouping marks, then an exponent only when digits follow it.
     let bytes = rest.as_bytes();
     let mut end = 0;
-    let mut sign = 1.0;
+    let mut minus = false;
     if rest.starts_with('−') {
-        sign = -1.0;
+        minus = true;
         end = '−'.len_utf8();
     } else if bytes[0] == b'-' || bytes[0] == b'+' {
         if bytes[0] == b'-' {
-            sign = -1.0;
+            minus = true;
         }
         end = 1;
     }
@@ -972,8 +994,11 @@ pub fn read_measure(s: &str, decimal_comma: bool) -> Option<Measure<'_>> {
         // A unit on both sides (`US$ 5 USD`, `~3 kg`): written as a whole, it names none.
         (false, false) => Some(s.trim()),
     };
-    let value = n * sign * if negative { -1.0 } else { 1.0 };
-    Some(Measure { value, unit })
+    Some(Measure {
+        value: if minus != negative { n.negated() } else { n },
+        digits: number,
+        unit,
+    })
 }
 
 /// What [`check`] makes of a value for a property that declares a unit.
@@ -983,7 +1008,7 @@ pub enum Check {
     /// number: the declared type decides, as before.
     Pass,
     /// The value in the declared unit (unchanged when it was written in it).
-    Value { value: f64, from: &'static str },
+    Value { value: Parsed, from: &'static str },
     /// A unit of another dimension or currency, or one this engine does not know: the
     /// value is held, never stored as if it were in the declared unit.
     Mismatch { written: String, unit: String },
@@ -992,13 +1017,15 @@ pub enum Check {
 /// Reads `v` against `declared`. `context` is the unit a header or a table title gives
 /// the value when it writes none of its own (`Weight (g)`, `(단위: g)`).
 pub fn check(v: &Value, context: Option<&str>, declared: &'static Unit) -> Check {
-    let in_unit = |value: f64, unit_text: &str, written: String| -> Check {
+    let in_unit = |value: Parsed, unit_text: &str, written: String| -> Check {
         match lookup(unit_text) {
-            Some(from) => match from.convert(value, declared) {
+            Some(from) => match from.convert_read(&value, declared) {
                 Some(value) => Check::Value {
                     value,
                     from: from.symbol,
                 },
+                // Past every number once converted: the declared type says so.
+                None if from.converts_to(declared) => Check::Pass,
                 None => Check::Mismatch {
                     written,
                     unit: from.symbol.to_string(),
@@ -1011,7 +1038,7 @@ pub fn check(v: &Value, context: Option<&str>, declared: &'static Unit) -> Check
         }
     };
     match v {
-        Value::Number(n) => match (n.as_f64(), context) {
+        Value::Number(n) => match (number::parse(&n.to_string()), context) {
             (Some(f), Some(c)) => in_unit(f, c, n.to_string()),
             _ => Check::Pass,
         },
@@ -1199,7 +1226,8 @@ mod tests {
 
     #[test]
     fn measures_read_with_the_unit_on_either_side() {
-        let m = |s| read_measure(s, false).map(|m| (m.value, m.unit.map(str::to_string)));
+        let m =
+            |s| read_measure(s, false).map(|m| (m.value.num.as_f64(), m.unit.map(str::to_string)));
         assert_eq!(m("3 lb"), Some((3.0, Some("lb".into()))));
         assert_eq!(m("72kg"), Some((72.0, Some("kg".into()))));
         assert_eq!(m("1.5 t"), Some((1.5, Some("t".into()))));
@@ -1221,21 +1249,21 @@ mod tests {
         assert_eq!(
             check(&json!("3 lb"), None, kg),
             Check::Value {
-                value: 1.36077711,
+                value: number::parse("1.36077711").unwrap(),
                 from: "lb"
             }
         );
         assert_eq!(
             check(&json!("1500"), Some("g"), kg),
             Check::Value {
-                value: 1.5,
+                value: number::parse("1.5").unwrap(),
                 from: "g"
             }
         );
         assert_eq!(
             check(&json!(1500), Some("g"), kg),
             Check::Value {
-                value: 1.5,
+                value: number::parse("1.5").unwrap(),
                 from: "g"
             }
         );
@@ -1243,7 +1271,7 @@ mod tests {
         assert_eq!(
             check(&json!("72 kg"), Some("g"), kg),
             Check::Value {
-                value: 72.0,
+                value: number::parse("72.0").unwrap(),
                 from: "kg"
             }
         );
@@ -1274,7 +1302,7 @@ mod tests {
         assert_eq!(
             check(&json!("1,200,000원"), None, krw),
             Check::Value {
-                value: 1_200_000.0,
+                value: number::parse("1200000").unwrap(),
                 from: "KRW"
             }
         );

@@ -31,6 +31,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::ir::number::{self, Num};
+
 use super::turtle::upper_snake;
 use super::{
     EntityTypeDef, KeyColumn, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint,
@@ -858,12 +860,10 @@ impl Reader {
         let text = render(g);
         if let Some((c, min, max)) = range_check(g) {
             if col.is_none_or(|x| x == c) {
-                let num = |x: f64| {
-                    if x.fract() == 0.0 && x.abs() < 1e15 {
-                        serde_json::json!(x as i64)
-                    } else {
-                        serde_json::json!(x)
-                    }
+                let num = |x: Num| {
+                    x.to_json(true)
+                        .or_else(|_| x.to_json(false))
+                        .unwrap_or_default()
                 };
                 let mut params = serde_json::json!({});
                 if let Some(m) = min {
@@ -939,9 +939,9 @@ fn render(g: &[Tok]) -> String {
 }
 
 /// `col >= n`, `col <= n`, `col BETWEEN a AND b`: (column, min, max).
-fn range_check(g: &[Tok]) -> Option<(String, Option<f64>, Option<f64>)> {
+fn range_check(g: &[Tok]) -> Option<(String, Option<Num>, Option<Num>)> {
     let col = g.first()?.ident()?;
-    let num = |toks: &[Tok]| -> Option<f64> {
+    let num = |toks: &[Tok]| -> Option<Num> {
         let s: String = toks
             .iter()
             .map(|t| match t {
@@ -950,7 +950,7 @@ fn range_check(g: &[Tok]) -> Option<(String, Option<f64>, Option<f64>)> {
                 _ => "x".into(),
             })
             .collect();
-        s.parse().ok()
+        number::parse(&s).map(|p| p.num)
     };
     if g.get(1).is_some_and(|t| t.is_kw("BETWEEN")) {
         let and = g.iter().position(|t| t.is_kw("AND"))?;

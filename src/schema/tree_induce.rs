@@ -35,6 +35,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
+use crate::ir::number::{self, Num};
 use crate::ir::{
     stable_entity_id, stable_relation_id, DocLocator, Entity, Modality, Provenance, Relation,
 };
@@ -100,7 +101,8 @@ enum Scalar {
     Null,
     Bool(bool),
     Int(i64),
-    Num(f64),
+    /// A number, and its text when that has more digits.
+    Num(f64, Option<Box<str>>),
     Str(String),
 }
 
@@ -110,7 +112,12 @@ impl Scalar {
             Scalar::Null => None,
             Scalar::Bool(b) => Some(b.to_string()),
             Scalar::Int(i) => Some(i.to_string()),
-            Scalar::Num(n) => Some(n.to_string()),
+            Scalar::Num(n, written) => Some(match written {
+                Some(t) => t.to_string(),
+                // `1e40`, not a one and forty zeros.
+                None if n.abs() >= 1e21 => format!("{n:e}"),
+                None => n.to_string(),
+            }),
             Scalar::Str(s) => Some(s.clone()),
         }
     }
@@ -477,6 +484,23 @@ enum Frame {
         items: Vec<Node>,
         cut: usize,
     },
+}
+
+/// A number written with a fraction or an exponent. A whole one past 2^53 is the integer it
+/// spells, and one no JSON number holds (`1e400`, `123456789012345678.99`) is kept as
+/// written, as an integer past `i64` is.
+fn float_scalar(raw: &str) -> Option<Scalar> {
+    let p = number::parse(raw)?;
+    let whole_past_f64 = p.num.is_integer() && p.num.as_f64().abs() >= 9_007_199_254_740_992.0;
+    Some(match (p.num, number::fitting(&p, false)) {
+        (Num::Int(i), Some(_)) if whole_past_f64 && i64::try_from(i).is_ok() => {
+            Scalar::Int(i as i64)
+        }
+        (_, Some(_)) if !(whole_past_f64 && p.differs_as_f64) => {
+            Scalar::Num(p.num.as_f64(), p.rounded.then(|| raw.trim().into()))
+        }
+        _ => Scalar::Str(raw.trim().to_string()),
+    })
 }
 
 /// An iterative JSON reader over bytes: no recursion, so nesting depth cannot overflow
@@ -910,11 +934,9 @@ impl<'a> JsonParser<'a> {
                 let s = if let Ok(i) = raw.parse::<i64>() {
                     Scalar::Int(i)
                 } else if raw.contains(['.', 'e', 'E']) {
-                    match raw.parse::<f64>() {
-                        Ok(f) if f.is_finite() => Scalar::Num(f),
-                        // Past f64 (`1e400`): kept as written, as an integer past i64 is.
-                        Ok(_) => Scalar::Str(raw.to_string()),
-                        Err(_) => {
+                    match float_scalar(raw) {
+                        Some(s) => s,
+                        None => {
                             self.i = start;
                             return None;
                         }
@@ -1159,6 +1181,49 @@ fn read_json(text: &str, from: usize) -> Result<JsonRead, Broken> {
     }
 }
 
+/// A JSON text as a [`Value`]. `serde_json` refuses a number past `f64` (`1e400`) and with
+/// it the whole text: such a number is read as the text written.
+pub(crate) fn json_text_value(text: &str) -> Option<Value> {
+    match serde_json::from_str(text) {
+        Ok(v) => Some(v),
+        Err(e) if e.to_string().starts_with("number out of range") => {
+            debug!("JSON holds a number past f64; kept as text");
+            read_json(text, 0).ok().map(|r| node_value(r.root))
+        }
+        Err(_) => None,
+    }
+}
+
+/// A YAML text as a [`Value`], which holds no integer past `u64`: such a number is read as
+/// the text written.
+pub(crate) fn yaml_text_value(text: &str) -> Option<Value> {
+    match serde_yaml::from_str(text) {
+        Ok(v) => Some(v),
+        Err(e) if e.to_string().contains("number out of range") => {
+            debug!("YAML holds an integer past u64; kept as text");
+            parse_yaml(text)
+                .filter(|d| d.limits.is_empty())
+                .map(|d| node_value(d.root))
+        }
+        Err(_) => None,
+    }
+}
+
+fn node_value(n: Node) -> Value {
+    match n.kind {
+        Kind::Map(es) => es
+            .into_iter()
+            .map(|e| (e.key, node_value(e.node)))
+            .collect(),
+        Kind::Seq(items) => items.into_iter().map(node_value).collect(),
+        Kind::Leaf(Scalar::Null) => Value::Null,
+        Kind::Leaf(Scalar::Bool(b)) => Value::from(b),
+        Kind::Leaf(Scalar::Int(i)) => Value::from(i),
+        Kind::Leaf(Scalar::Num(f, _)) => Value::from(f),
+        Kind::Leaf(Scalar::Str(s)) => Value::from(s),
+    }
+}
+
 #[cfg(test)]
 fn parse_json(text: &str, from: usize) -> Option<Node> {
     read_json(text, from).ok().map(|r| r.root)
@@ -1337,6 +1402,15 @@ impl<'de> Visitor<'de> for YSeed<'_> {
         self.tick()?;
         Ok(i64::try_from(v).map_or_else(|_| YVal::Str(v.to_string()), YVal::Int))
     }
+    /// Past `i64` and `u64`: kept as written.
+    fn visit_i128<E: de::Error>(self, v: i128) -> Result<YVal, E> {
+        self.tick()?;
+        Ok(YVal::Str(v.to_string()))
+    }
+    fn visit_u128<E: de::Error>(self, v: u128) -> Result<YVal, E> {
+        self.tick()?;
+        Ok(YVal::Str(v.to_string()))
+    }
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<YVal, E> {
         self.tick()?;
         Ok(if v.is_finite() {
@@ -1503,6 +1577,27 @@ impl YamlLocator<'_> {
         Some((at, self.cursor))
     }
 
+    /// The text of the float `n` right after the last key or value found: the parser gives
+    /// its nearest `f64`, which may have lost digits.
+    fn find_float(&mut self, n: f64) -> Option<(&str, Span)> {
+        let (base, w) = self.window();
+        let mut from = 0usize;
+        // An anchor, a dash or a comment may stand before the value.
+        for token in w
+            .split(|c: char| c.is_whitespace() || ",[]{}:\"'".contains(c))
+            .take(16)
+        {
+            if token.parse::<f64>().is_ok_and(|f| f == n) {
+                let span = (base + from, base + from + token.len());
+                self.cursor = span.1;
+                return Some((&self.text[span.0..span.1], span));
+            }
+            from += token.len();
+            from += w[from..].chars().next().map_or(0, char::len_utf8);
+        }
+        None
+    }
+
     /// A string value: as written, else its first line (a block scalar is indented).
     fn find_str(&mut self, s: &str) -> Option<Span> {
         self.find(s).or_else(|| {
@@ -1564,7 +1659,7 @@ impl YamlLocator<'_> {
             YVal::Null => Node::leaf(Scalar::Null, at),
             YVal::Bool(b) => Node::leaf(Scalar::Bool(b), at),
             YVal::Int(i) => Node::leaf(Scalar::Int(i), at),
-            YVal::Num(n) => Node::leaf(Scalar::Num(n), at),
+            YVal::Num(n) => Node::leaf(Scalar::Num(n, None), at),
             YVal::Str(s) => Node::leaf(Scalar::Str(s), at),
         }
     }
@@ -1633,8 +1728,13 @@ impl YamlLocator<'_> {
                 Node::leaf(Scalar::Int(i), span)
             }
             YVal::Num(n) => {
+                if let Some((raw, span)) = self.find_float(n) {
+                    if let Some(s) = float_scalar(raw) {
+                        return Node::leaf(s, span);
+                    }
+                }
                 let span = self.find(&n.to_string()).unwrap_or(here);
-                Node::leaf(Scalar::Num(n), span)
+                Node::leaf(Scalar::Num(n, None), span)
             }
             YVal::Str(s) => {
                 let span = self.find_str(&s).unwrap_or(here);
@@ -1753,14 +1853,15 @@ fn toml_value(v: &toml_edit::Value, text: &str, depth: usize, nodes: &mut usize)
         V::Integer(f) => Node::leaf(Scalar::Int(*f.value()), span),
         V::Float(f) => {
             let x = *f.value();
-            Node::leaf(
+            let raw = text.get(span.0..span.1).unwrap_or("").replace('_', "");
+            let scalar = float_scalar(&raw).unwrap_or_else(|| {
                 if x.is_finite() {
-                    Scalar::Num(x)
+                    Scalar::Num(x, None)
                 } else {
                     Scalar::Str(x.to_string())
-                },
-                span,
-            )
+                }
+            });
+            Node::leaf(scalar, span)
         }
         V::Boolean(f) => Node::leaf(Scalar::Bool(*f.value()), span),
         V::Datetime(f) => Node::leaf(Scalar::Str(f.value().to_string()), span),
@@ -2691,7 +2792,7 @@ fn infer(vals: &[&Scalar], from_text: bool) -> Datatype {
         match v {
             Scalar::Bool(_) => b += 1,
             Scalar::Int(_) => i += 1,
-            Scalar::Num(_) => f += 1,
+            Scalar::Num(..) => f += 1,
             Scalar::Str(_) => s += 1,
             Scalar::Null => {}
         }
@@ -2735,7 +2836,9 @@ fn json_value(s: &Scalar, dt: Datatype) -> Option<Value> {
         (Scalar::Null, _) => None,
         (Scalar::Bool(b), Datatype::Boolean) => Some(Value::Bool(*b)),
         (Scalar::Int(i), Datatype::Integer | Datatype::Decimal) => Some(Value::from(*i)),
-        (Scalar::Num(n), Datatype::Decimal) => serde_json::Number::from_f64(*n).map(Value::Number),
+        (Scalar::Num(n, _), Datatype::Decimal) => {
+            serde_json::Number::from_f64(*n).map(Value::Number)
+        }
         (Scalar::Str(t), dt) => typed(t.trim(), dt),
         (other, _) => other.text().map(Value::String),
     }
@@ -2973,6 +3076,8 @@ fn induce_doc(doc: &Doc, text: &str, file: &str) -> (Prebuilt, Vec<String>) {
     let mut ent_of: Vec<String> = Vec::with_capacity(objs.len());
     let mut anchors: Vec<Src> = Vec::with_capacity(objs.len());
     let mut prop_keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    // `Type.property` -> numbers written with more digits than a JSON number keeps.
+    let mut rounded: BTreeMap<String, usize> = BTreeMap::new();
     for (oi, o) in objs.iter().enumerate() {
         let (name, name_src, _) = &names[oi];
         let anchor = name_src.clone().unwrap_or_else(|| {
@@ -3012,6 +3117,15 @@ fn induce_doc(doc: &Doc, text: &str, file: &str) -> (Prebuilt, Vec<String>) {
                     p
                 }
             };
+            let near = v.vals().iter().filter(|x| match x.s {
+                Scalar::Num(_, written) => dt == Datatype::Decimal && written.is_some(),
+                Scalar::Str(t) => dt == Datatype::Decimal && number::is_rounded(t),
+                _ => false,
+            });
+            let near = near.count();
+            if near > 0 {
+                *rounded.entry(format!("{}.{out_key}", o.ty)).or_default() += near;
+            }
             let vals: Vec<Value> = v
                 .vals()
                 .iter()
@@ -3338,7 +3452,10 @@ fn induce_doc(doc: &Doc, text: &str, file: &str) -> (Prebuilt, Vec<String>) {
             entities,
             relations,
             schema: Some(schema),
-            notes: Vec::new(),
+            notes: rounded
+                .iter()
+                .map(|(place, n)| number::rounded_line(place, *n))
+                .collect(),
             nested: true,
         },
         warnings,

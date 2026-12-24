@@ -52,7 +52,9 @@ impl Kind {
         Some(match v {
             Value::Null => return None,
             Value::Bool(_) => Kind::Boolean,
-            Value::Number(n) if n.is_i64() || n.is_u64() => Kind::Long,
+            Value::Number(n) if n.is_i64() => Kind::Long,
+            // Past the 64-bit `long` of Neo4j and GraphML: its digits, as text.
+            Value::Number(n) if n.is_u64() => Kind::Text,
             Value::Number(_) => Kind::Double,
             Value::Array(_) => Kind::TextList,
             _ => Kind::Text,

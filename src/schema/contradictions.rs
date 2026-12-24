@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use tracing::{debug, info};
 
 use super::{constraint_pattern, Cardinality, ConstraintKind, OntologySchema, PropertyDef};
+use crate::ir::number::Num;
 use crate::pipeline::relation_counts::CountRule;
 use crate::pipeline::validator::{enum_allows, in_range, value_matches_type};
 
@@ -1399,7 +1400,7 @@ fn some_value_fits(ty: &str, limits: &[&Limit]) -> bool {
     // Text is compared with a number by the number it spells, with text by characters. A
     // number ignores a bound written as text.
     let integer = matches!(lower.as_str(), "integer" | "int");
-    let numbers = Bounds::of(&ranges, |v| v.as_f64());
+    let numbers = Bounds::of(&ranges, |v| Num::of_json(v.as_number()?));
     if numbers.clash(|a, b| a.partial_cmp(b)) || (integer && numbers.no_integer()) {
         return false;
     }
@@ -1442,29 +1443,18 @@ impl<T: Copy> Bounds<T> {
     }
 }
 
-impl Bounds<f64> {
-    /// No whole number lies between the bounds (`above 1 and below 2`). Bounds past 2^53
-    /// are not exact as `f64` and are not judged.
+impl Bounds<Num> {
+    /// No whole number lies between the bounds (`above 1 and below 2`).
     fn no_integer(&self) -> bool {
-        const EXACT: f64 = 9_007_199_254_740_992.0;
-        let lo = self.min.iter().map(|&(b, open)| {
-            if open && b.fract() == 0.0 {
-                b + 1.0
-            } else {
-                b.ceil()
-            }
+        // The nearest whole number inside a bound; `as` stops at the ends of `i128`.
+        let lo = self.min.iter().map(|&(b, open)| match b {
+            Num::Int(i) => i.saturating_add(open.into()),
+            Num::Float(f) => f.ceil() as i128,
         });
-        let hi = self.max.iter().map(|&(b, open)| {
-            if open && b.fract() == 0.0 {
-                b - 1.0
-            } else {
-                b.floor()
-            }
+        let hi = self.max.iter().map(|&(b, open)| match b {
+            Num::Int(i) => i.saturating_sub(open.into()),
+            Num::Float(f) => f.floor() as i128,
         });
-        let (lo, hi) = (
-            lo.fold(f64::NEG_INFINITY, f64::max),
-            hi.fold(f64::INFINITY, f64::min),
-        );
-        lo.abs() < EXACT && hi.abs() < EXACT && lo > hi
+        matches!((lo.max(), hi.min()), (Some(lo), Some(hi)) if lo > hi)
     }
 }

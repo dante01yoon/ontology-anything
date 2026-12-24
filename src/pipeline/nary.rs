@@ -27,6 +27,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tracing::{debug, info};
 
+use crate::ir::number;
 use crate::ir::{
     conflict_hold, same_value, Entity, HeldEnds, HeldFact, HeldReason, Modality, OntologyIR,
     Provenance, Relation,
@@ -457,12 +458,11 @@ fn columns(table: &Table, rt: &RelationTypeDef, schema: &OntologySchema) -> Opti
 fn typed(v: &str, p: &PropertyDef) -> Value {
     let t = v.trim();
     match p.prop_type.as_str() {
-        "integer" => t
-            .parse::<i64>()
-            .map(Value::from)
-            .unwrap_or_else(|_| Value::from(t)),
+        "integer" => number::parse(t)
+            .and_then(|n| n.num.to_json(true).ok())
+            .unwrap_or_else(|| Value::from(t)),
         "number" => crate::pipeline::schema_driven::read_number(t, false)
-            .map(|(n, _)| json!(n))
+            .and_then(|(n, _)| n.num.to_json(false).ok())
             .unwrap_or_else(|| Value::from(t)),
         "boolean" => match t.to_ascii_lowercase().as_str() {
             "true" | "yes" | "y" | "1" => Value::Bool(true),

@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::ir::number::{self, Parsed};
 use crate::pipeline::grounded_v2::structured::Cell;
 use crate::pipeline::schema_driven::{decimal_comma_column, read_number};
 use crate::schema::units::{self, Dim, Unit};
@@ -181,9 +182,9 @@ pub fn header_unit(header: &str) -> Option<&'static str> {
 }
 
 /// A number as a sheet writes it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Written {
-    pub value: f64,
+    pub value: Parsed,
     /// `USD`, `KRW`, `%`, ... when a symbol or code stands beside the digits.
     pub unit: Option<&'static str>,
     /// Written with a decimal mark (`99.00`, `2,5`).
@@ -301,7 +302,7 @@ pub fn read_written(v: &str, decimal_comma: bool) -> Option<Written> {
     };
     formatted |= s.contains(',') || decimal_comma;
     Some(Written {
-        value: if negative { -n } else { n },
+        value: if negative { n.negated() } else { n },
         unit,
         fraction,
         formatted,
@@ -328,23 +329,31 @@ pub struct MeasureFormat {
 }
 
 impl NumberFormat {
-    /// The JSON number of a cell of this column, or `None` when it does not read so.
-    pub fn value(&self, v: &str) -> Option<serde_json::Value> {
-        let n = match self.measure {
+    /// The number of a cell of this column, or `None` when it does not read so.
+    fn read(&self, v: &str) -> Option<Parsed> {
+        Some(match self.measure {
             Some(m) => {
                 let w = units::read_measure(v, self.decimal_comma)?;
                 let from = match w.unit {
                     Some(u) => units::lookup(u)?,
                     None => m.bare,
                 };
-                from.convert(w.value, m.to)?
+                from.convert_read(&w.value, m.to)?
             }
             None => read_written(v, self.decimal_comma)?.value,
-        };
-        if self.integer && n.fract() == 0.0 && n.abs() < 9.0e15 {
-            return Some(serde_json::Value::from(n as i64));
-        }
-        serde_json::Number::from_f64(n).map(serde_json::Value::Number)
+        })
+    }
+
+    /// The JSON value of a cell of this column, and whether its number is rounded: the
+    /// text as written when no JSON number holds it, `None` when it is no number.
+    pub fn value(&self, v: &str) -> Option<(serde_json::Value, bool)> {
+        let n = self.read(v)?;
+        let whole = self.integer.then(|| number::fitting(&n, true)).flatten();
+        let fit = whole.or_else(|| number::fitting(&n, false));
+        Some(match fit {
+            Some(j) => (j, n.rounded),
+            None => (serde_json::Value::from(v.trim()), false),
+        })
     }
 }
 
@@ -428,8 +437,7 @@ pub fn measure_format<'a>(
     };
     let mut integer = true;
     for v in real {
-        let n = fmt.value(v)?;
-        integer &= n.is_i64() || n.is_u64() || n.as_f64().is_some_and(|f| f.fract() == 0.0);
+        integer &= fmt.read(v)?.num.is_integer();
     }
     Some((NumberFormat { integer, ..fmt }, to.symbol))
 }
@@ -457,7 +465,9 @@ pub fn number_format<'a>(values: impl Iterator<Item = &'a str> + Clone) -> Optio
         }
         any = true;
         formatted |= w.formatted;
-        integer &= !w.fraction && w.value.fract() == 0.0;
+        // One value no JSON number holds keeps the whole column as text.
+        number::fitting(&w.value, false)?;
+        integer &= !w.fraction && w.value.num.is_integer();
     }
     (any && formatted).then_some(NumberFormat {
         integer,
@@ -519,7 +529,7 @@ impl RowScan {
         }
         let numbers: Vec<(usize, f64)> = rest
             .iter()
-            .filter_map(|(j, c)| read_written(&c.value, false).map(|w| (*j, w.value)))
+            .filter_map(|(j, c)| read_written(&c.value, false).map(|w| (*j, w.value.num.as_f64())))
             .collect();
         let totals_like = is_total_label(&label.value)
             && rest
@@ -671,7 +681,7 @@ mod tests {
 
     #[test]
     fn formatted_numbers_read_with_their_unit() {
-        let r = |v| read_written(v, false).map(|w| (w.value, w.unit));
+        let r = |v| read_written(v, false).map(|w| (w.value.num.as_f64(), w.unit));
         assert_eq!(r("$1,234.56"), Some((1234.56, Some("USD"))));
         assert_eq!(r("₩1,200,000"), Some((1_200_000.0, Some("KRW"))));
         assert_eq!(r("1,200,000원"), Some((1_200_000.0, Some("KRW"))));
@@ -691,12 +701,15 @@ mod tests {
         assert_eq!((price.integer, price.unit), (false, Some("USD")));
         let stock = f(&["(20)", "150", "1,024"]).unwrap();
         assert_eq!((stock.integer, stock.unit), (true, None));
-        assert_eq!(stock.value("(20)"), Some(serde_json::json!(-20)));
+        assert_eq!(stock.value("(20)"), Some((serde_json::json!(-20), false)));
         assert!(f(&["$10", "€20"]).is_none());
         assert!(f(&["10", "20"]).is_none());
         let eu = f(&["1.234,5", "2,5"]).unwrap();
         assert!(eu.decimal_comma);
-        assert_eq!(eu.value("1.234,5"), Some(serde_json::json!(1234.5)));
+        assert_eq!(
+            eu.value("1.234,5"),
+            Some((serde_json::json!(1234.5), false))
+        );
     }
 
     #[test]

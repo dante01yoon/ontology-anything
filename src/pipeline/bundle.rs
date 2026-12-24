@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ir::number::{self, Num};
 use crate::ir::{Entity, Provenance, Relation};
 
 /// One file inside a multi-file extraction request.
@@ -163,14 +164,10 @@ fn val_str(v: &Value) -> String {
     }
 }
 
-fn parse_numeric(v: &Value) -> Option<f64> {
+fn parse_numeric(v: &Value) -> Option<Num> {
     match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s
-            .trim()
-            .replace([',', '$', '€', '₩', '£'], "")
-            .parse::<f64>()
-            .ok(),
+        Value::Number(n) => Num::of_json(n),
+        Value::String(s) => number::parse(&s.replace([',', '$', '€', '₩', '£'], "")).map(|p| p.num),
         _ => None,
     }
 }
@@ -178,7 +175,10 @@ fn parse_numeric(v: &Value) -> Option<f64> {
 fn values_equal(field: &str, a: &Value, b: &Value) -> bool {
     if AMOUNT_KEYS.contains(&field) {
         if let (Some(na), Some(nb)) = (parse_numeric(a), parse_numeric(b)) {
-            return (na - nb).abs() < 1e-6;
+            return match (na, nb) {
+                (Num::Int(a), Num::Int(b)) => a == b,
+                _ => (na.as_f64() - nb.as_f64()).abs() < 1e-6,
+            };
         }
     }
     norm_str(&val_str(a)) == norm_str(&val_str(b))
