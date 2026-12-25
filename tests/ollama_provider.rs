@@ -1072,8 +1072,9 @@ async fn builtin_cloud_model_ids_become_the_configured_model() {
 // Upstream error text, redirects, base_url normalization, pinned runs
 // ---------------------------------------------------------------------------------------
 
-/// What a gateway or model server might quote back from the document.
-const SECRET: &str = "CONFIDENTIAL: Ada's salary is 4200";
+/// What a gateway or model server might quote back from the document. No digits: the log
+/// also holds timestamps and ports, and `11.042009Z` contains `4200`.
+const SECRET: &str = "CONFIDENTIAL: Ada's salary is forty-two hundred";
 
 /// Every log line of this test binary. One global subscriber, because a thread-local
 /// default misses events whose callsite another test thread registered first.
@@ -1155,7 +1156,7 @@ async fn upstream_error_text_reaches_neither_the_caller_nor_the_log() {
             .to_string();
         assert!(err.contains(expected), "{status}: {err}");
         assert!(
-            !err.contains("CONFIDENTIAL") && !err.contains("4200"),
+            !err.contains("CONFIDENTIAL") && !err.contains("forty-two"),
             "{status}: {err}"
         );
         server.abort();
@@ -1187,7 +1188,7 @@ async fn upstream_error_text_reaches_neither_the_caller_nor_the_log() {
     );
     assert!(log.contains("retryable Ollama error"), "{log}");
     assert!(
-        !log.contains("CONFIDENTIAL") && !log.contains("4200"),
+        !log.contains("CONFIDENTIAL") && !log.contains("forty-two"),
         "{log}"
     );
 }
