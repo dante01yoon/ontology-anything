@@ -450,16 +450,24 @@ async fn every_output_format_serializes() {
     }
 }
 
-/// The 1-minute load average divided by the CPUs this process may use (0 when unknown).
+/// The 1-minute load average divided by the CPUs this process may use (0 when unknown,
+/// as on Windows, which has no load average).
 fn load_per_cpu() -> f64 {
-    let mut avg = [0f64; 3];
-    // SAFETY: getloadavg writes at most `avg.len()` doubles into the array.
-    let n = unsafe { libc::getloadavg(avg.as_mut_ptr(), avg.len() as libc::c_int) };
-    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-    if n < 1 {
-        return 0.0;
+    #[cfg(unix)]
+    {
+        let mut avg = [0f64; 3];
+        // SAFETY: getloadavg writes at most `avg.len()` doubles into the array.
+        let n = unsafe { libc::getloadavg(avg.as_mut_ptr(), avg.len() as libc::c_int) };
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        if n < 1 {
+            return 0.0;
+        }
+        avg[0] / cpus
     }
-    avg[0] / cpus
+    #[cfg(not(unix))]
+    {
+        0.0
+    }
 }
 
 #[tokio::test]
